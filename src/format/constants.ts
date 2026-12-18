@@ -18,13 +18,40 @@ export const PATHS = {
 
   /** Transaction logs directory */
   TRANSACTIONS: "transactions",
+
+  /** V3 node tree pages directory */
+  NODES: "nodes",
+
+  /** V3 chunk-refs tree pages directory */
+  CHUNK_REFS: "chunk-refs",
+
+  /** V3 index base tree pages directory */
+  INDEX_BASE: "indexes/base",
+
+  /** V3 index delta tree pages directory */
+  INDEX_DELTA: "indexes/delta",
+
+  /** V3 catalog roots directory */
+  CATALOG_ROOTS: "catalog/roots",
+
+  /** V3 catalog snapshots tree pages directory */
+  CATALOG_SNAPSHOTS: "catalog/snapshots",
+
+  /** V3 catalog ops tree pages directory */
+  CATALOG_OPS: "catalog/ops",
 } as const;
 
 /** Repository info file path (v2 format) */
 export const REPO_INFO_PATH = "repo";
 
-/** Repository config file path (v1 format; v2 keeps the config in the repo file) */
+/** Repository config file path (v1 format; v2/v3 keep the config in the repo file) */
 export const CONFIG_PATH = "config.yaml";
+
+/** V3 recent repo info hint file path */
+export const V3_RECENT_PATH = "recent";
+
+/** V3 catalog creation reservation file path */
+export const V3_CATALOG_CREATED_PATH = "catalog/created";
 
 /**
  * Get the storage path prefix for a branch ref directory.

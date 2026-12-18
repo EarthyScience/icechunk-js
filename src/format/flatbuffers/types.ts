@@ -11,8 +11,11 @@
 /** 12-byte object ID (SnapshotId, ManifestId, ChunkId) */
 export type ObjectId12 = Uint8Array; // Always 12 bytes
 
-/** 8-byte object ID (NodeId) */
+/** 8-byte object ID (v1/v2 NodeId) */
 export type ObjectId8 = Uint8Array; // Always 8 bytes
+
+/** 20-byte object ID (v3 NodeId / IndexId) */
+export type ObjectId20 = Uint8Array; // Always 20 bytes
 
 /**
  * Validate and cast a Uint8Array to ObjectId12.
@@ -38,10 +41,23 @@ export function asObjectId8(bytes: Uint8Array): ObjectId8 {
   return bytes as ObjectId8;
 }
 
+/**
+ * Validate and cast a Uint8Array to ObjectId20.
+ * @throws Error if the array is not exactly 20 bytes
+ */
+export function asObjectId20(bytes: Uint8Array): ObjectId20 {
+  if (bytes.length !== 20) {
+    throw new Error(
+      `Invalid ObjectId20: expected 20 bytes, got ${bytes.length}`,
+    );
+  }
+  return bytes as ObjectId20;
+}
+
 /** Metadata key-value pair */
 export interface MetadataItem {
   name: string;
-  /** Value serialized as MessagePack (v1) or FlexBuffers (v2) */
+  /** Value serialized as MessagePack (v1), FlexBuffers (v2), or JSON (v3) */
   value: Uint8Array;
 }
 
@@ -174,8 +190,8 @@ export type NodeData = GroupNodeData | ArrayNodeData;
 
 /** Snapshot of a single node (array or group) */
 export interface NodeSnapshot {
-  /** Node ID */
-  id: ObjectId8;
+  /** Node ID (8 bytes in Icechunk 1/2, 20 bytes in Icechunk 3) */
+  id: ObjectId8 | ObjectId20;
 
   /** Absolute path in the repository */
   path: string;
@@ -221,10 +237,19 @@ export interface InlineChunkPayload {
   data: Uint8Array;
 }
 
-/** Native chunk - stored in repository's chunk storage */
+/** Native chunk - stored in repository's chunk storage (v1/v2, or v2 chunk in upgraded v3 repo) */
 export interface NativeChunkPayload {
   type: "native";
   chunkId: ObjectId12;
+  offset: number;
+  length: number;
+}
+
+/** Native v3 chunk - stored at chunks/<xx>/<yy>/<chunkName(writer, seq)> */
+export interface NativeV3ChunkPayload {
+  type: "native_v3";
+  writer: Uint8Array;
+  seq: bigint;
   offset: number;
   length: number;
 }
@@ -243,6 +268,7 @@ export interface VirtualChunkPayload {
 export type ChunkPayload =
   | InlineChunkPayload
   | NativeChunkPayload
+  | NativeV3ChunkPayload
   | VirtualChunkPayload;
 
 // =============================================================================

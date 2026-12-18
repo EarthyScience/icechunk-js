@@ -28,43 +28,58 @@ try {
     cwd: PROJECT_DIR,
   });
 
-  execSync(`node scripts/postgen-fbs.cjs "${tmp}"`, {
+  execSync(`node scripts/postgen-fbs.cjs "${tmp}" generated`, {
     stdio: "inherit",
     cwd: PROJECT_DIR,
   });
 
-  execSync(`npx prettier --write "${join(tmp, "generated")}"`, {
+  execSync(`"${flatc}" -T -o "${tmp}" --gen-all ./flatbuffers/v3.fbs`, {
     stdio: "inherit",
     cwd: PROJECT_DIR,
   });
 
-  // Compare generated files
-  const generatedDir = join(tmp, "generated");
-  const committedDir = join(
-    PROJECT_DIR,
-    "src",
-    "format",
-    "flatbuffers",
-    "generated",
+  execSync(`node scripts/postgen-fbs.cjs "${tmp}" ic3`, {
+    stdio: "inherit",
+    cwd: PROJECT_DIR,
+  });
+
+  execSync(
+    `npx prettier --write "${join(tmp, "generated")}" "${join(tmp, "ic3")}"`,
+    {
+      stdio: "inherit",
+      cwd: PROJECT_DIR,
+    },
   );
 
-  const genFiles = readdirSync(generatedDir).sort();
-  const comFiles = readdirSync(committedDir).sort();
-
+  // Compare generated files for both v1/v2 (generated) and v3 (ic3)
   let dirty = false;
 
-  if (genFiles.join(",") !== comFiles.join(",")) {
-    console.error("File list mismatch:");
-    console.error("  generated:", genFiles.join(", "));
-    console.error("  committed:", comFiles.join(", "));
-    dirty = true;
-  } else {
-    for (const file of genFiles) {
-      const a = readFileSync(join(generatedDir, file), "utf8");
-      const b = readFileSync(join(committedDir, file), "utf8");
-      if (a !== b) {
-        console.error(`DIFF: ${file}`);
-        dirty = true;
+  for (const subdir of ["generated", "ic3"]) {
+    const generatedDir = join(tmp, subdir);
+    const committedDir = join(
+      PROJECT_DIR,
+      "src",
+      "format",
+      "flatbuffers",
+      subdir,
+    );
+
+    const genFiles = readdirSync(generatedDir).sort();
+    const comFiles = readdirSync(committedDir).sort();
+
+    if (genFiles.join(",") !== comFiles.join(",")) {
+      console.error(`File list mismatch in ${subdir}:`);
+      console.error("  generated:", genFiles.join(", "));
+      console.error("  committed:", comFiles.join(", "));
+      dirty = true;
+    } else {
+      for (const file of genFiles) {
+        const a = readFileSync(join(generatedDir, file), "utf8");
+        const b = readFileSync(join(committedDir, file), "utf8");
+        if (a !== b) {
+          console.error(`DIFF: ${subdir}/${file}`);
+          dirty = true;
+        }
       }
     }
   }

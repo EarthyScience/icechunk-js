@@ -28,7 +28,12 @@ export type {
 export { Repository } from "./reader/repository.js";
 export type { RepositoryOptions, RefData } from "./reader/repository.js";
 export { ReadSession } from "./reader/session.js";
-export type { ReadOptions } from "./reader/session.js";
+export type {
+  ReadOptions,
+  PaginatedListOptions,
+  PaginatedNodesOptions,
+  PaginatedResult,
+} from "./reader/session.js";
 export { createRangeCoalescer } from "./reader/range-coalescer.js";
 export type {
   RangeCoalescingFn,
@@ -65,6 +70,7 @@ export type {
   ChunkPayload,
   InlineChunkPayload,
   NativeChunkPayload,
+  NativeV3ChunkPayload,
   VirtualChunkPayload,
   ManifestRef,
   ManifestFileInfo,
@@ -73,6 +79,7 @@ export type {
   MetadataItem,
   ObjectId12,
   ObjectId8,
+  ObjectId20,
   TransactionLogEntry,
   ArrayUpdatedChunksInfo,
   UpdatedChunkIndices,
@@ -97,3 +104,28 @@ export {
   encodeObjectId8,
   decodeObjectId8,
 } from "./format/object-id.js";
+
+// Icechunk 3 secondary index querying & errors
+export {
+  DEFAULT_V3_PAGE_CACHE_SIZE,
+  UnsupportedIndexError,
+  V3CorruptRepositoryError,
+} from "./format/v3/index.js";
+export type {
+  IndexListing,
+  BTreeIndexDefinition,
+  IndexPipeline,
+  IndexSelector,
+  IndexMetaField,
+  IndexTransform,
+  IndexRoundMode,
+  IndexPredicate,
+  IndexAttrTest,
+  IndexValueType,
+  IndexValue,
+  IndexQueryExpr,
+  IndexQueryOutput,
+  IndexQueryOptions,
+  IndexQueryRecord,
+  IndexQueryResult,
+} from "./format/v3/index.js";

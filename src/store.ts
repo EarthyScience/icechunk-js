@@ -6,11 +6,22 @@
  */
 
 import { Repository } from "./reader/repository.js";
-import { ReadSession } from "./reader/session.js";
+import {
+  ReadSession,
+  type PaginatedListOptions,
+  type PaginatedNodesOptions,
+  type PaginatedResult,
+} from "./reader/session.js";
 import { HttpStorage } from "./storage/http-storage.js";
 import type { Storage, FetchClient } from "./storage/storage.js";
 import { NotFoundError } from "./storage/storage.js";
 import type { NodeSnapshot } from "./format/flatbuffers/types.js";
+import type {
+  IndexListing,
+  IndexQueryExpr,
+  IndexQueryOptions,
+  IndexQueryResult,
+} from "./format/v3/index.js";
 import {
   createRangeCoalescer,
   isRangeCoalescer,
@@ -57,8 +68,8 @@ export interface IcechunkStoreOptions {
   /** AbortSignal for cancelling initialization */
   signal?: AbortSignal;
 
-  /** Format version hint to skip auto-detection. 'v1' skips /repo request. */
-  formatVersion?: "v1" | "v2";
+  /** Format version hint to skip auto-detection. 'v1' skips /repo and v3 catalog requests. */
+  formatVersion?: "v1" | "v2" | "v3";
 
   /**
    * Pluggable HTTP client for virtual chunk fetching.
@@ -80,6 +91,12 @@ export interface IcechunkStoreOptions {
    * large manifests.
    */
   maxManifestCacheSize?: number;
+
+  /**
+   * Maximum number of decoded Icechunk 3 B-tree pages to keep in the LRU cache
+   * (default: 256). Increase this when browsing wide multi-array collections.
+   */
+  v3PageCacheSize?: number;
 
   /**
    * Range coalescing for chunk reads. On by default: reads issued in the
@@ -225,7 +242,11 @@ export class IcechunkStore implements AsyncReadable {
       ? { signal: options.signal }
       : undefined;
     const repo = await Repository.open(
-      { storage, formatVersion: options.formatVersion },
+      {
+        storage,
+        formatVersion: options.formatVersion,
+        v3PageCacheSize: options.v3PageCacheSize,
+      },
       requestOptions,
     );
 
@@ -290,7 +311,10 @@ export class IcechunkStore implements AsyncReadable {
 
     try {
       if (parsed.type === "metadata") {
-        const data = this.session.getRawMetadata(resolvedPath);
+        const data =
+          typeof this.session.getRawMetadataAsync === "function"
+            ? await this.session.getRawMetadataAsync(resolvedPath, opts)
+            : this.session.getRawMetadata(resolvedPath);
         return data ?? undefined;
       }
 
@@ -359,7 +383,10 @@ export class IcechunkStore implements AsyncReadable {
       }
 
       // For metadata keys, fetch full data and slice
-      const data = this.session.getRawMetadata(resolvedPath);
+      const data =
+        typeof this.session.getRawMetadataAsync === "function"
+          ? await this.session.getRawMetadataAsync(resolvedPath, opts)
+          : this.session.getRawMetadata(resolvedPath);
       if (!data) return undefined;
 
       if ("suffixLength" in range) {
@@ -408,6 +435,26 @@ export class IcechunkStore implements AsyncReadable {
     return scoped;
   }
 
+  /** Resolve an optional group path for `listChildren*` relative to `basePath`. */
+  private resolveGroupPath(parentPath?: string): string {
+    if (parentPath == null) {
+      return this.basePath ? `/${this.basePath}` : "/";
+    }
+    if (this.basePath) {
+      return (
+        `/${this.basePath}/${parentPath.replace(/^\//, "")}`
+          .replace(/\/+/g, "/")
+          .replace(/\/+$/, "") || "/"
+      );
+    }
+    return (
+      (parentPath.startsWith("/") ? parentPath : `/${parentPath}`).replace(
+        /\/+$/,
+        "",
+      ) || "/"
+    );
+  }
+
   /**
    * List direct children of a group by name.
    *
@@ -416,28 +463,63 @@ export class IcechunkStore implements AsyncReadable {
    * @returns Array of child names (e.g., ["temperature", "precipitation"])
    */
   listChildren(parentPath?: string): string[] {
-    let path: string;
-    if (parentPath == null) {
-      path = this.basePath ? `/${this.basePath}` : "/";
-    } else if (this.basePath) {
-      path =
-        `/${this.basePath}/${parentPath.replace(/^\//, "")}`
-          .replace(/\/+/g, "/")
-          .replace(/\/+$/, "") || "/";
-    } else {
-      // Normalize: ensure leading slash, strip trailing slashes
-      path =
-        (parentPath.startsWith("/") ? parentPath : `/${parentPath}`).replace(
-          /\/+$/,
-          "",
-        ) || "/";
-    }
-    const nodes = this.session.listChildren(path);
+    const nodes = this.session.listChildren(this.resolveGroupPath(parentPath));
     return nodes.map((node) => {
       // Extract the last path segment as the child name
       const segments = node.path.split("/");
       return segments[segments.length - 1];
     });
+  }
+
+  /**
+   * List direct children of a group by name asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  async listChildrenAsync(
+    parentPath?: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<string[]> {
+    const nodes = await this.session.listChildrenAsync(
+      this.resolveGroupPath(parentPath),
+      opts,
+    );
+    return nodes.map((node) => {
+      const segments = node.path.split("/");
+      return segments[segments.length - 1];
+    });
+  }
+
+  /**
+   * Paginated listing of direct child names in a group.
+   *
+   * Ideal for huge Icechunk 3 collections where a single group holds millions
+   * of arrays/scenes. Resuming from `cursor` seeks in O(height).
+   */
+  async listChildrenPaginated(
+    parentPath?: string,
+    opts?: PaginatedListOptions,
+  ): Promise<PaginatedResult<string>> {
+    const page = await this.session.listChildrenPaginated(
+      this.resolveGroupPath(parentPath),
+      opts,
+    );
+    return {
+      items: page.items.map((node) => {
+        const segments = node.path.split("/");
+        return segments[segments.length - 1]!;
+      }),
+      nextCursor: page.nextCursor,
+    };
+  }
+
+  /**
+   * Total number of nodes (groups and arrays) in the snapshot.
+   *
+   * Zero I/O on all format versions (including paged Icechunk 3 snapshots).
+   */
+  nodeCount(): number {
+    return this.session.nodeCount();
   }
 
   /**
@@ -450,18 +532,87 @@ export class IcechunkStore implements AsyncReadable {
   }
 
   /**
+   * List all nodes in the snapshot asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  listNodesAsync(opts?: { signal?: AbortSignal }): Promise<NodeSnapshot[]> {
+    return this.session.listNodesAsync(opts);
+  }
+
+  /** Resolve a node/group path relative to this store's `basePath` scope. */
+  private resolveScopedPath(path: string): string {
+    return (
+      (this.basePath
+        ? `/${this.basePath}/${path.replace(/^\//, "")}`.replace(/\/+/g, "/")
+        : path
+      ).replace(/\/+$/, "") || "/"
+    );
+  }
+
+  /**
+   * Paginated listing of nodes across the snapshot (optionally scoped to `prefix`).
+   * Note: like `listNodes()`, this operates on the full snapshot unless `prefix` is given.
+   */
+  listNodesPaginated(
+    opts?: PaginatedNodesOptions,
+  ): Promise<PaginatedResult<NodeSnapshot>> {
+    return this.session.listNodesPaginated(opts);
+  }
+
+  /**
+   * Batch lookup of multiple node paths in one B-tree traversal.
+   * Paths are resolved relative to this store's scope (`resolve()`).
+   */
+  getNodesAsync(
+    paths: readonly string[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<Array<NodeSnapshot | null>> {
+    return this.session.getNodesAsync(
+      paths.map((p) => this.resolveScopedPath(p)),
+      opts,
+    );
+  }
+
+  /**
+   * List Icechunk 3 secondary indexes defined on this snapshot.
+   * Returns an empty array for Icechunk 1/2 repositories.
+   */
+  listIndexes(): IndexListing[] {
+    return this.session.listIndexes();
+  }
+
+  /**
+   * Query Icechunk 3 secondary B-tree indexes across the snapshot
+   * (`eq`, `range`, `missing`, `and`, `or`).
+   */
+  query(
+    expr: IndexQueryExpr,
+    opts?: IndexQueryOptions,
+  ): Promise<IndexQueryResult> {
+    return this.session.query(expr, opts);
+  }
+
+  /**
    * Get a node by path.
    *
    * @param path - Absolute path (e.g., "/array" or "/group/nested")
    * @returns NodeSnapshot or null if not found
    */
   getNode(path: string): NodeSnapshot | null {
-    const fullPath =
-      (this.basePath
-        ? `/${this.basePath}/${path.replace(/^\//, "")}`.replace(/\/+/g, "/")
-        : path
-      ).replace(/\/+$/, "") || "/";
-    return this.session.getNode(fullPath);
+    return this.session.getNode(this.resolveScopedPath(path));
+  }
+
+  /**
+   * Get a node by path asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  getNodeAsync(
+    path: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<NodeSnapshot | null> {
+    return this.session.getNodeAsync(this.resolveScopedPath(path), opts);
   }
 
   /**
@@ -471,12 +622,19 @@ export class IcechunkStore implements AsyncReadable {
    * @returns Parsed JSON metadata or null if node not found
    */
   getMetadata(path: string): unknown | null {
-    const fullPath =
-      (this.basePath
-        ? `/${this.basePath}/${path.replace(/^\//, "")}`.replace(/\/+/g, "/")
-        : path
-      ).replace(/\/+$/, "") || "/";
-    return this.session.getMetadata(fullPath);
+    return this.session.getMetadata(this.resolveScopedPath(path));
+  }
+
+  /**
+   * Get parsed Zarr metadata for a node asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  getMetadataAsync(
+    path: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<unknown | null> {
+    return this.session.getMetadataAsync(this.resolveScopedPath(path), opts);
   }
 }
 

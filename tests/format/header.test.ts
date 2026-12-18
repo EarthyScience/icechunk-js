@@ -53,6 +53,12 @@ describe("parseHeader", () => {
     expect(header.specVersion).toBe(SpecVersion.V2_0);
   });
 
+  it("should parse spec version V3_0", () => {
+    const data = createHeader({ specVersion: SpecVersion.V3_0 });
+    const header = parseHeader(data);
+    expect(header.specVersion).toBe(SpecVersion.V3_0);
+  });
+
   it.each([
     ["Snapshot", FileType.Snapshot],
     ["Manifest", FileType.Manifest],
@@ -60,6 +66,12 @@ describe("parseHeader", () => {
     ["TransactionLog", FileType.TransactionLog],
     ["Chunk", FileType.Chunk],
     ["RepoInfo", FileType.RepoInfo],
+    ["V3NodeLeaf", FileType.V3NodeLeaf],
+    ["V3ChunkRefsLeaf", FileType.V3ChunkRefsLeaf],
+    ["V3BTreeLeaf", FileType.V3BTreeLeaf],
+    ["V3BTreeDeltaLeaf", FileType.V3BTreeDeltaLeaf],
+    ["V3Internal", FileType.V3Internal],
+    ["V3RecordLeaf", FileType.V3RecordLeaf],
   ])("should parse file type %s", (_name, fileType) => {
     const data = createHeader({ fileType });
     const header = parseHeader(data);

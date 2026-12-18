@@ -4,8 +4,8 @@
  * Header format (39 bytes total):
  * - Bytes 0-11:  Magic bytes "ICE🧊CHUNK" (12 bytes)
  * - Bytes 12-35: Implementation name (24 bytes, space-padded)
- * - Byte 36:     Spec version (1 = v1.0, 2 = v2.0)
- * - Byte 37:     File type (1-6)
+ * - Byte 36:     Spec version (1 = v1.0, 2 = v2.0, 3 = v3.0)
+ * - Byte 37:     File type (1-6, 8-13)
  * - Byte 38:     Compression algorithm (0 = none, 1 = zstd)
  */
 
@@ -32,6 +32,7 @@ export const MAGIC_BYTES = new Uint8Array([
 export enum SpecVersion {
   V1_0 = 1,
   V2_0 = 2,
+  V3_0 = 3,
 }
 
 /** File type enum */
@@ -42,6 +43,13 @@ export enum FileType {
   TransactionLog = 4,
   Chunk = 5,
   RepoInfo = 6,
+  // 7 was FilesystemStub on the fs-storage branch; it stays retired.
+  V3NodeLeaf = 8,
+  V3ChunkRefsLeaf = 9,
+  V3BTreeLeaf = 10,
+  V3BTreeDeltaLeaf = 11,
+  V3Internal = 12,
+  V3RecordLeaf = 13,
 }
 
 /** Compression algorithm enum */
@@ -103,7 +111,8 @@ export function parseHeader(data: Uint8Array): IcechunkHeader {
   const specVersionByte = data[36];
   if (
     specVersionByte !== SpecVersion.V1_0 &&
-    specVersionByte !== SpecVersion.V2_0
+    specVersionByte !== SpecVersion.V2_0 &&
+    specVersionByte !== SpecVersion.V3_0
   ) {
     throw new HeaderParseError(`Invalid spec version: ${specVersionByte}`);
   }
@@ -111,7 +120,10 @@ export function parseHeader(data: Uint8Array): IcechunkHeader {
 
   // Parse file type (byte 37)
   const fileTypeByte = data[37];
-  if (fileTypeByte < 1 || fileTypeByte > 6) {
+  if (
+    (fileTypeByte < 1 || fileTypeByte > 6) &&
+    (fileTypeByte < 8 || fileTypeByte > 13)
+  ) {
     throw new HeaderParseError(`Invalid file type: ${fileTypeByte}`);
   }
   const fileType = fileTypeByte as FileType;

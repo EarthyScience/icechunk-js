@@ -10,7 +10,7 @@
 const fs = require("fs");
 const path = require("path");
 
-const generatedDir = path.join(process.argv[2], "generated");
+const generatedDir = path.join(process.argv[2], process.argv[3] || "generated");
 
 const tsFiles = fs
   .readdirSync(generatedDir)

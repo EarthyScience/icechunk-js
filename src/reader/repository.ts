@@ -29,6 +29,18 @@ import {
   type VirtualChunkContainer,
 } from "../format/flatbuffers/repo-parser.js";
 import { parseConfigYamlContainers } from "../format/config-yaml.js";
+import {
+  FileType,
+  HEADER_SIZE,
+  SpecVersion,
+  parseHeader,
+} from "../format/header.js";
+import { V3PageCache, type ParsedV3RepoInfo } from "../format/v3/index.js";
+import {
+  V3CreationUnfinishedError,
+  loadV3RepoInfo,
+  resolveV3SnapshotEntry,
+} from "./v3-catalog.js";
 import { ReadSession } from "./session.js";
 
 /** Reference data stored in ref.json files */
@@ -41,8 +53,18 @@ export interface RefData {
 export interface RepositoryOptions {
   /** Storage backend to use */
   storage: Storage;
-  /** Format version hint to skip auto-detection. 'v1' skips /repo request. */
-  formatVersion?: "v1" | "v2";
+  /** Format version hint to skip auto-detection. 'v1' skips /repo and v3 catalog requests. */
+  formatVersion?: "v1" | "v2" | "v3";
+  /** Maximum decoded Icechunk 3 tree pages to retain in the shared LRU cache (default: 256). */
+  v3PageCacheSize?: number;
+}
+
+/** Sentinel error when a v2 `repo` file was replaced by an Icechunk 2 -> 3 upgrade switch. */
+class ReplacedV2RepoError extends Error {
+  constructor() {
+    super("Repository v2 info file was replaced during Icechunk 3 upgrade");
+    this.name = "ReplacedV2RepoError";
+  }
 }
 
 /**
@@ -57,9 +79,43 @@ export class Repository {
   private repoInfo: ParsedRepo | null = null;
   private repoInfoAttempted = false;
   private v1Containers: VirtualChunkContainer[] | null = null;
+  private repoInfoV3: ParsedV3RepoInfo | null = null;
+  private repoInfoV3Attempted = false;
+  private v3PageCache?: V3PageCache;
+  private readonly v3PageCacheSize?: number;
 
-  private constructor(storage: Storage) {
+  private constructor(storage: Storage, v3PageCacheSize?: number) {
     this.storage = storage;
+    this.v3PageCacheSize = v3PageCacheSize;
+  }
+
+  private getV3PageCache(): V3PageCache {
+    if (!this.v3PageCache) {
+      this.v3PageCache = new V3PageCache(this.v3PageCacheSize);
+    }
+    return this.v3PageCache;
+  }
+
+  /**
+   * Load and cache the v3 repo info via the Icechunk 3 catalog protocol.
+   */
+  private async loadRepoInfoV3(
+    options?: RequestOptions,
+  ): Promise<ParsedV3RepoInfo | null> {
+    if (this.repoInfoV3Attempted) {
+      return this.repoInfoV3;
+    }
+    this.repoInfoV3Attempted = true;
+
+    try {
+      this.repoInfoV3 = await loadV3RepoInfo(this.storage, options);
+      return this.repoInfoV3;
+    } catch (error) {
+      if (isAbortError(error)) {
+        this.repoInfoV3Attempted = false;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -67,6 +123,7 @@ export class Repository {
    *
    * Uses getObject() directly to avoid race conditions with exists().
    * - NotFoundError => v1 format (no repo file)
+   * - ReplacedV2RepoError => repo file has a v3 header from an Icechunk 2->3 upgrade
    * - Any other error => hard error (parse failure, etc.)
    *
    * @param options - Optional request options (signal for cancellation)
@@ -87,12 +144,30 @@ export class Repository {
         ...options,
         cache: "no-cache",
       });
+      if (data.length >= HEADER_SIZE) {
+        let header;
+        try {
+          header = parseHeader(data);
+        } catch {
+          // Let parseRepo produce the standard error message
+        }
+        if (
+          header &&
+          header.specVersion === SpecVersion.V3_0 &&
+          header.fileType === FileType.RepoInfo
+        ) {
+          throw new ReplacedV2RepoError();
+        }
+      }
       this.repoInfo = parseRepo(data);
       return this.repoInfo;
     } catch (error) {
       // Propagate abort errors
       if (isAbortError(error)) {
         this.repoInfoAttempted = false; // Allow retry
+        throw error;
+      }
+      if (error instanceof ReplacedV2RepoError) {
         throw error;
       }
       // NotFoundError means v1 format (no repo file)
@@ -150,8 +225,9 @@ export class Repository {
   /**
    * Open an icechunk repository.
    *
-   * - Try to load and parse repo info file (v2+ format)
-   * - If NotFoundError, check for main branch (v1 format)
+   * - Try v3 catalog (`recent` / `catalog/created` + `catalog/roots/`) first
+   * - Fall back to v2 `repo` info file (detecting half-switched v2->v3 upgrades)
+   * - Fall back to v1 main branch ref
    * - Parse failures are hard errors (matching Rust behavior)
    *
    * @param options - Repository options including storage backend
@@ -162,21 +238,92 @@ export class Repository {
     options: RepositoryOptions,
     requestOptions?: RequestOptions,
   ): Promise<Repository> {
-    const repo = new Repository(options.storage);
+    const repo = new Repository(options.storage, options.v3PageCacheSize);
 
     if (options.formatVersion === "v1") {
       // User asserts v1 format - skip all validation, defer errors to checkout
       repo.repoInfoAttempted = true;
+      repo.repoInfoV3Attempted = true;
       return repo;
     }
 
-    // Try v2 format first - load and parse to fail fast on corruption
-    const repoInfo = await repo.loadRepoInfo(requestOptions);
-    if (repoInfo) {
-      return repo; // v2 format - repo file exists and parsed successfully
+    if (options.formatVersion === "v3") {
+      repo.repoInfoAttempted = true;
+      const repoInfoV3 = await repo.loadRepoInfoV3(requestOptions);
+      if (repoInfoV3) {
+        return repo;
+      }
+      throw new Error("Repository info not found but v3 format was specified");
     }
+
     if (options.formatVersion === "v2") {
+      repo.repoInfoV3Attempted = true;
+      try {
+        const repoInfo = await repo.loadRepoInfo(requestOptions);
+        if (repoInfo) {
+          return repo;
+        }
+      } catch (error) {
+        if (error instanceof ReplacedV2RepoError) {
+          throw new Error(
+            "Repository has been upgraded to Icechunk 3, but v2 format was specified",
+          );
+        }
+        throw error;
+      }
       throw new Error("Repository info not found but v2 format was specified");
+    }
+
+    // Auto-detect: probe v3 catalog and v2 `/repo` concurrently so v1/v2 repos
+    // never pay an extra round trip waiting for v3 404s, while still preferring
+    // v3 when present (matching Rust `fetch_spec_version_labelled`).
+    const [v3Res, v2Res] = await Promise.allSettled([
+      repo.loadRepoInfoV3(requestOptions),
+      repo.loadRepoInfo(requestOptions),
+    ]);
+
+    if (v3Res.status === "rejected" && isAbortError(v3Res.reason)) {
+      throw v3Res.reason;
+    }
+    if (v2Res.status === "rejected" && isAbortError(v2Res.reason)) {
+      throw v2Res.reason;
+    }
+
+    if (v3Res.status === "fulfilled" && v3Res.value) {
+      repo.repoInfo = null;
+      repo.repoInfoAttempted = true;
+      return repo;
+    }
+
+    const v3DiscoveryError: unknown =
+      v3Res.status === "rejected" ? v3Res.reason : null;
+
+    if (v2Res.status === "fulfilled") {
+      if (v2Res.value) {
+        return repo; // v2 format - repo file exists and parsed successfully
+      }
+    } else {
+      const error = v2Res.reason;
+      if (error instanceof ReplacedV2RepoError) {
+        // The switch of an Icechunk 2 -> 3 upgrade replaced `repo` and writes
+        // the first v3 root right after: re-check v3 once before declaring the
+        // upgrade half-switched.
+        repo.repoInfoV3Attempted = false;
+        try {
+          const retryV3 = await repo.loadRepoInfoV3(requestOptions);
+          if (retryV3) {
+            return repo;
+          }
+        } catch (retryErr) {
+          if (!(retryErr instanceof V3CreationUnfinishedError)) {
+            throw retryErr;
+          }
+        }
+        throw new Error(
+          "An upgrade of this repository to Icechunk 3 stopped half way",
+        );
+      }
+      throw error;
     }
 
     // Auto-detect: check for main branch (v1 format)
@@ -188,6 +335,10 @@ export class Repository {
     );
     if (mainExists) {
       return repo;
+    }
+
+    if (v3DiscoveryError !== null) {
+      throw v3DiscoveryError;
     }
 
     throw new Error(
@@ -293,7 +444,13 @@ export class Repository {
    * @returns Array of branch names
    */
   async listBranches(): Promise<string[]> {
-    // Try v2 format first
+    // Try v3 format first
+    const repoInfoV3 = await this.loadRepoInfoV3();
+    if (repoInfoV3) {
+      return [...repoInfoV3.branches.keys()];
+    }
+
+    // Try v2 format next
     const repoInfo = await this.loadRepoInfo();
     if (repoInfo) {
       return listBranchesFromRepo(repoInfo);
@@ -331,7 +488,13 @@ export class Repository {
    * @returns Array of tag names
    */
   async listTags(): Promise<string[]> {
-    // Try v2 format first
+    // Try v3 format first
+    const repoInfoV3 = await this.loadRepoInfoV3();
+    if (repoInfoV3) {
+      return [...repoInfoV3.tags.keys()];
+    }
+
+    // Try v2 format next
     const repoInfo = await this.loadRepoInfo();
     if (repoInfo) {
       return listTagsFromRepo(repoInfo);
@@ -406,7 +569,22 @@ export class Repository {
     name: string,
     options?: RequestOptions,
   ): Promise<ReadSession> {
-    // Try v2 format first
+    // Try v3 format first
+    const repoInfoV3 = await this.loadRepoInfoV3(options);
+    if (repoInfoV3) {
+      const snapshotId = repoInfoV3.branches.get(name);
+      if (!snapshotId) {
+        throw new Error(`Branch not found: ${name}`);
+      }
+      return ReadSession.open(this.storage, snapshotId, {
+        ...options,
+        specVersion: SpecVersion.V3_0,
+        virtualChunkContainers: repoInfoV3.virtualChunkContainers,
+        v3PageCache: this.getV3PageCache(),
+      });
+    }
+
+    // Try v2 format next
     const repoInfo = await this.loadRepoInfo(options);
     if (repoInfo) {
       const snapshotId = resolveBranch(repoInfo, name);
@@ -415,6 +593,7 @@ export class Repository {
       }
       return ReadSession.open(this.storage, snapshotId, {
         ...options,
+        specVersion: SpecVersion.V2_0,
         virtualChunkContainers: repoInfo.virtualChunkContainers,
       });
     }
@@ -437,6 +616,7 @@ export class Repository {
     ]);
     return ReadSession.open(this.storage, snapshotId, {
       ...options,
+      specVersion: SpecVersion.V1_0,
       virtualChunkContainers,
     });
   }
@@ -452,7 +632,22 @@ export class Repository {
     name: string,
     options?: RequestOptions,
   ): Promise<ReadSession> {
-    // Try v2 format first
+    // Try v3 format first
+    const repoInfoV3 = await this.loadRepoInfoV3(options);
+    if (repoInfoV3) {
+      const snapshotId = repoInfoV3.tags.get(name);
+      if (!snapshotId) {
+        throw new Error(`Tag not found: ${name}`);
+      }
+      return ReadSession.open(this.storage, snapshotId, {
+        ...options,
+        specVersion: SpecVersion.V3_0,
+        virtualChunkContainers: repoInfoV3.virtualChunkContainers,
+        v3PageCache: this.getV3PageCache(),
+      });
+    }
+
+    // Try v2 format next
     const repoInfo = await this.loadRepoInfo(options);
     if (repoInfo) {
       const snapshotId = resolveTag(repoInfo, name);
@@ -461,6 +656,7 @@ export class Repository {
       }
       return ReadSession.open(this.storage, snapshotId, {
         ...options,
+        specVersion: SpecVersion.V2_0,
         virtualChunkContainers: repoInfo.virtualChunkContainers,
       });
     }
@@ -491,6 +687,7 @@ export class Repository {
     ]);
     return ReadSession.open(this.storage, snapshotId, {
       ...options,
+      specVersion: SpecVersion.V1_0,
       virtualChunkContainers,
     });
   }
@@ -510,11 +707,21 @@ export class Repository {
       typeof snapshotId === "string"
         ? decodeObjectId12(snapshotId)
         : snapshotId;
-    // Sessions get VCC resolution from the repo file (v2) or, when there is
+    // Sessions get VCC resolution from the repo file (v3/v2) or, when there is
     // none, from config.yaml (v1).
+    const repoInfoV3 = await this.loadRepoInfoV3(options);
+    if (repoInfoV3) {
+      return ReadSession.open(this.storage, id, {
+        ...options,
+        specVersion: SpecVersion.V3_0,
+        virtualChunkContainers: repoInfoV3.virtualChunkContainers,
+        v3PageCache: this.getV3PageCache(),
+      });
+    }
     const repoInfo = await this.loadRepoInfo(options);
     return ReadSession.open(this.storage, id, {
       ...options,
+      specVersion: repoInfo ? SpecVersion.V2_0 : SpecVersion.V1_0,
       virtualChunkContainers: repoInfo
         ? repoInfo.virtualChunkContainers
         : await this.loadV1Containers(options),
@@ -539,6 +746,52 @@ export class Repository {
     flushedAt: Date;
     metadata: Record<string, unknown>;
   }> {
+    if (session.getSpecVersion() === SpecVersion.V3_0) {
+      const repoInfoV3 = await this.loadRepoInfoV3(options);
+      if (!repoInfoV3) {
+        throw new Error("Repository v3 info not available for history walk");
+      }
+      let currentId: Uint8Array | null = session.getSnapshotId();
+      const seen = new Set<string>();
+      let prevGeneration: bigint | null = null;
+
+      while (currentId) {
+        options?.signal?.throwIfAborted();
+        const idStr = encodeObjectId12(currentId);
+        if (seen.has(idStr)) {
+          throw new Error(`Cycle in snapshot history at ${idStr}`);
+        }
+        seen.add(idStr);
+
+        const entry = await resolveV3SnapshotEntry(
+          this.storage,
+          this.getV3PageCache(),
+          repoInfoV3,
+          currentId,
+          options,
+        );
+        if (entry === undefined) {
+          throw new Error(`Snapshot ${idStr} not found in repo info`);
+        }
+        if (prevGeneration !== null && entry.generation >= prevGeneration) {
+          throw new Error(
+            `Malformed v3 snapshot history: generation ${entry.generation} at ${idStr} is not less than child generation ${prevGeneration}`,
+          );
+        }
+        prevGeneration = entry.generation;
+
+        yield {
+          id: idStr,
+          message: entry.message,
+          flushedAt: new Date(Number(entry.flushedAt / 1000n)),
+          metadata: entry.metadata,
+        };
+
+        currentId = entry.parentId;
+      }
+      return;
+    }
+
     let current: ReadSession | null = session;
     const seen = new Set<string>();
 
@@ -565,7 +818,7 @@ export class Repository {
     }
   }
 
-  /** v2 snapshots record ancestry only in the repo file. */
+  /** v2 repos record authoritative ancestry in the repo info. */
   private async resolveParentFromRepoInfo(
     session: ReadSession,
     options?: RequestOptions,

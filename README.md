@@ -9,8 +9,8 @@ Read-only JavaScript/TypeScript reader for Icechunk repositories, designed for
 use with [zarrita](https://github.com/manzt/zarrita.js).
 
 - Pure TypeScript, works in browsers and Node.js 18+
-- Icechunk v1 and v2 format auto-detection
-- All chunk payload types: inline, native, and virtual
+- Icechunk v1, v2, and v3 format auto-detection
+- All chunk payload types: inline, native (v1/v2 and v3), and virtual
 
 ## Getting Started
 
@@ -89,8 +89,9 @@ const store = await IcechunkStore.open("https://example.com/repo", {
   branch: "main",
   // tag: 'v1.0',
   // snapshot: 'ABC123...',
-  // formatVersion: 'v1',     // skip format auto-detection for v1 repos
-  // maxManifestCacheSize: 50, // LRU cache size (default: 100)
+  // formatVersion: 'v1',     // skip format auto-detection ('v1' | 'v2' | 'v3')
+  // maxManifestCacheSize: 50, // v1/v2 manifest LRU cache size (default: 100)
+  // v3PageCacheSize: 512,     // v3 B-tree page LRU cache size (default: 256)
   // coalesce: { maxGap: 256 << 10, maxBytes: 16 << 20, maxWasteRatio: 1, window: 0 }, // or false
   // withRangeCoalescing, // zarrita's wrapper instead of the built-in one
   // signal: abortController.signal, // cancel initialization
@@ -111,11 +112,35 @@ const store = await IcechunkStore.open(myStorage, { branch: "main" });
 // Scope to a subpath (shares the same session and cache)
 const scoped = store.resolve("group/subgroup");
 
-// Browse the hierarchy
+// Browse the hierarchy (synchronous for v1/v2 and embedded v3 snapshots;
+// use listChildrenAsync / listNodesAsync / getNodeAsync / getNodesAsync /
+// getMetadataAsync for paged v3 snapshots with large node trees)
 const children = store.listChildren("/"); // direct children of root
 const allNodes = store.listNodes(); // all nodes in the snapshot
 const node = store.getNode("/temperature"); // single node by path
 const meta = store.getMetadata("/temperature"); // parsed zarr.json
+
+// Paginated browsing for large Icechunk 3 collections (O(height) cursor seek)
+const totalNodes = store.nodeCount(); // zero I/O on all versions (including paged v3)
+const page = await store.listChildrenPaginated("/scenes", { limit: 100 });
+if (page.nextCursor) {
+  const nextPage = await store.listChildrenPaginated("/scenes", {
+    limit: 100,
+    cursor: page.nextCursor,
+  });
+}
+
+// Secondary B-tree index queries on Icechunk 3 repositories
+const indexes = store.listIndexes();
+const matches = await store.query(
+  {
+    and: [
+      { eq: { index: "tile", value: "T18TXL" } },
+      { range: { index: "cloud_cover", lo: 0, hi: 10 } },
+    ],
+  },
+  { output: "paths", limit: 50 },
+);
 
 // Access the underlying session for advanced operations
 const session = store.session;
@@ -180,12 +205,13 @@ to the regional endpoint or a CORS-enabled proxy in that case.
 
 For direct access to branches, tags, and checkouts.
 
-> **Note:** Over plain HTTP, `listBranches()` and `listTags()` only work
-> reliably with v2 repos, which embed refs in the top-level `repo` file. For v1
-> repos, direct `checkoutBranch()` / `checkoutTag()` can work when the target
-> ref still lives at the legacy `ref.json` path, but versioned ref filenames
-> still require `listPrefix()` discovery, which `HttpStorage` does not provide.
-> Use a listing-capable storage backend for full v1 branch/tag support.
+> **Note:** Over plain HTTP, `listBranches()` and `listTags()` work reliably
+> with v2 repos (embedded in `repo`) and v3 repos (resolved via `recent` /
+> `catalog/roots/`). For v1 repos, direct `checkoutBranch()` / `checkoutTag()`
+> can work when the target ref still lives at the legacy `ref.json` path, but
+> versioned ref filenames still require `listPrefix()` discovery, which
+> `HttpStorage` does not provide. Use a listing-capable storage backend for
+> full v1 branch/tag support.
 
 ```typescript
 import { Repository, HttpStorage } from "icechunk-js";

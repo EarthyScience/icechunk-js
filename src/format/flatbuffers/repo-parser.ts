@@ -91,14 +91,16 @@ export function parseRepo(data: Uint8Array): ParsedRepo {
   }
 
   const snapshotsLength = repo.snapshotsLength();
-  const virtualChunkContainers = parseVirtualChunkContainers(repo);
+  const virtualChunkContainers = parseVirtualChunkContainersFromBytes(
+    repo.configArray(),
+  );
 
   return { repo, specVersion, snapshotsLength, virtualChunkContainers };
 }
 
 /**
  * Extract virtual chunk containers from the flexbuffers-encoded
- * RepositoryConfig, including each container's S3 store config (region/
+ * RepositoryConfig bytes, including each container's S3 store config (region/
  * endpoint/addressing). Unnamed containers are included too — they still
  * match absolute chunk locations by `urlPrefix` even though they can't be
  * referenced by `vcc://name`. Returned sorted by descending `urlPrefix`
@@ -108,9 +110,10 @@ export function parseRepo(data: Uint8Array): ParsedRepo {
  * failures are swallowed because virtual chunk resolution is best-effort; a
  * `vcc://` location with no matching name surfaces a clear error at fetch time.
  */
-function parseVirtualChunkContainers(repo: FbsRepo): VirtualChunkContainer[] {
+export function parseVirtualChunkContainersFromBytes(
+  configBytes: Uint8Array | null,
+): VirtualChunkContainer[] {
   const result: VirtualChunkContainer[] = [];
-  const configBytes = repo.configArray();
   if (!configBytes || configBytes.length === 0) return result;
 
   let config: unknown;
