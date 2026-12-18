@@ -46,6 +46,22 @@ describe("deserializeMetadata", () => {
       expect(result["prototype"]).toBe(123);
       expect(result["polluted"]).toBeUndefined();
     });
+
+    it("should keep a null prototype when decoding reserved keys in v3", () => {
+      const enc = new TextEncoder();
+      const items: MetadataItem[] = [
+        { name: "__proto__", value: enc.encode('{"polluted":true}') },
+        { name: "constructor", value: enc.encode('"ctor"') },
+        { name: "prototype", value: enc.encode("123") },
+      ];
+      const result = deserializeMetadata(items, SpecVersion.V3_0);
+
+      expect(Object.getPrototypeOf(result)).toBeNull();
+      expect(result["__proto__"]).toEqual({ polluted: true });
+      expect(result["constructor"]).toBe("ctor");
+      expect(result["prototype"]).toBe(123);
+      expect(result["polluted"]).toBeUndefined();
+    });
   });
 
   describe("v1 (MessagePack)", () => {
@@ -130,6 +146,28 @@ describe("deserializeMetadata", () => {
       const items: MetadataItem[] = [{ name: "key", value: slice }];
       const result = deserializeMetadata(items, SpecVersion.V2_0);
       expect(result).toEqual({ key: "sliced" });
+    });
+  });
+
+  describe("v3 (JSON)", () => {
+    const enc = new TextEncoder();
+
+    it("should decode JSON values", () => {
+      const items: MetadataItem[] = [
+        { name: "author", value: enc.encode('"alice"') },
+        { name: "count", value: enc.encode("42") },
+        { name: "nested", value: enc.encode('{"a":[1,true,null]}') },
+      ];
+      const result = deserializeMetadata(items, SpecVersion.V3_0);
+      expect(result).toEqual({
+        author: "alice",
+        count: 42,
+        nested: { a: [1, true, null] },
+      });
+    });
+
+    it("should handle empty items", () => {
+      expect(deserializeMetadata([], SpecVersion.V3_0)).toEqual({});
     });
   });
 });

@@ -34,3 +34,5 @@ tests/data/
 # flatc barrel files (generated but unused)
 src/format/flatbuffers/all.ts
 src/format/flatbuffers/generated.ts
+src/format/flatbuffers/ic3.ts
+src/format/flatbuffers/v3.ts

@@ -39,7 +39,7 @@ import {
   type ObjectId12,
   type TransactionLogEntry,
 } from "../format/flatbuffers/index.js";
-import { NotFoundError } from "../storage/storage.js";
+import { NotFoundError, StorageError } from "../storage/storage.js";
 import {
   makeStorageStore,
   makeUrlStore,
@@ -50,6 +50,37 @@ import type {
   VirtualChunkContainer,
   S3ContainerConfig,
 } from "../format/flatbuffers/repo-parser.js";
+import {
+  V3_CHUNK_REFS_TREE_SPEC,
+  V3_NODES_TREE_SPEC,
+  V3CorruptRepositoryError,
+  V3PageCache,
+  V3NodeLeafPage,
+  bytesEqual,
+  childrenPrefix,
+  chunkPathV3,
+  chunkRefsKey,
+  compareBytes,
+  coordsInGrid,
+  densePosition,
+  findInV3Tree,
+  findManyInV3Tree,
+  findSparseRef,
+  groupPrefix,
+  listV3Indexes,
+  nodeKey,
+  parseV3Snapshot,
+  prefixSuccessor,
+  runV3Query,
+  scanV3Tree,
+  snapshotPathV3,
+  type IndexListing,
+  type IndexQueryExpr,
+  type IndexQueryOptions,
+  type IndexQueryResult,
+  type ParsedV3Snapshot,
+  type V3NodeRecord,
+} from "../format/v3/index.js";
 
 /**
  * Byte-gap hint handed to a caller-supplied `withRangeCoalescing` wrapper
@@ -67,6 +98,28 @@ type RangeStoreKeyPart = string | number | null | readonly RangeStoreKeyPart[];
 
 function makeRangeStoreCacheKey(parts: readonly RangeStoreKeyPart[]): string {
   return JSON.stringify(parts);
+}
+
+/** Options for paginated child/node listing. */
+export interface PaginatedListOptions extends RequestOptions {
+  /** Maximum number of items to return per page (default: 1000). */
+  limit?: number;
+  /** Opaque cursor returned by a previous page's `nextCursor`. */
+  cursor?: string;
+}
+
+/** Options for paginated node listing across the snapshot or a subtree prefix. */
+export interface PaginatedNodesOptions extends PaginatedListOptions {
+  /** Optional group path prefix (e.g. `"/scenes"`) to scope the listing to that subtree. */
+  prefix?: string;
+}
+
+/** Result of a paginated listing call. */
+export interface PaginatedResult<T> {
+  /** Items in this page. */
+  items: T[];
+  /** Opaque cursor to fetch the next page, or `null` if no more items exist. */
+  nextCursor: string | null;
 }
 
 /** Options for chunk reads from a ReadSession. */
@@ -91,7 +144,9 @@ export interface ReadOptions extends RequestOptions {
  */
 export class ReadSession {
   private storage: Storage;
-  private snapshot: Snapshot;
+  private snapshot: Snapshot | null;
+  private v3Snapshot: ParsedV3Snapshot | null;
+  private v3PageCache?: V3PageCache;
   private specVersion: SpecVersion;
   private manifestCache: LRUCache<string, Manifest>;
   /**
@@ -122,16 +177,23 @@ export class ReadSession {
 
   private constructor(
     storage: Storage,
-    snapshot: Snapshot,
+    snapshot: Snapshot | null,
+    v3Snapshot: ParsedV3Snapshot | null,
     specVersion: SpecVersion,
     maxManifestCacheSize: number = 100,
     virtualChunkContainers?: VirtualChunkContainer[],
+    v3PageCache?: V3PageCache,
+    v3PageCacheSize?: number,
   ) {
     this.storage = storage;
     this.snapshot = snapshot;
+    this.v3Snapshot = v3Snapshot;
     this.specVersion = specVersion;
     this.manifestCache = new LRUCache(maxManifestCacheSize);
     this.manifestLoader = singleFlight(this.manifestCache);
+    if (v3Snapshot) {
+      this.v3PageCache = v3PageCache ?? new V3PageCache(v3PageCacheSize);
+    }
     this.virtualChunkContainers = virtualChunkContainers ?? [];
   }
 
@@ -266,44 +328,131 @@ export class ReadSession {
     options?: RequestOptions & {
       maxManifestCacheSize?: number;
       virtualChunkContainers?: VirtualChunkContainer[];
+      specVersion?: SpecVersion;
+      v3PageCache?: V3PageCache;
+      v3PageCacheSize?: number;
     },
   ): Promise<ReadSession> {
-    const { snapshot, specVersion } = await ReadSession.loadSnapshot(
-      storage,
-      snapshotId,
-      options,
-    );
+    const loaded = await ReadSession.loadSnapshot(storage, snapshotId, options);
     return new ReadSession(
       storage,
-      snapshot,
-      specVersion,
+      loaded.snapshot,
+      loaded.v3Snapshot,
+      loaded.specVersion,
       options?.maxManifestCacheSize,
       options?.virtualChunkContainers,
+      options?.v3PageCache,
+      options?.v3PageCacheSize,
     );
   }
 
-  /** Load and parse a snapshot from storage */
+  /**
+   * Load and parse a snapshot (v1, v2, or v3) from storage.
+   *
+   * When `specVersion` is omitted, tries the Icechunk 3 sharded snapshot path
+   * (`snapshots/<xx>/<yy>/<id>`) first and falls back to the v1/v2 flat path
+   * (`snapshots/<id>`) on 404/403, so upgraded v2->v3 repositories prefer the
+   * v3 representation even before legacy cleanup runs.
+   */
   private static async loadSnapshot(
     storage: Storage,
     snapshotId: Uint8Array,
-    options?: RequestOptions,
-  ): Promise<{ snapshot: Snapshot; specVersion: SpecVersion }> {
-    const path = getSnapshotPath(encodeObjectId12(snapshotId));
-    const data = await storage.getObject(path, undefined, options);
+    options?: RequestOptions & { specVersion?: SpecVersion },
+  ): Promise<{
+    snapshot: Snapshot | null;
+    v3Snapshot: ParsedV3Snapshot | null;
+    specVersion: SpecVersion;
+  }> {
+    const idStr = encodeObjectId12(snapshotId);
+    let data: Uint8Array;
+    let fromV3Path = false;
 
-    // Parse header
+    if (options?.specVersion === SpecVersion.V3_0) {
+      data = await storage.getObject(snapshotPathV3(idStr), undefined, options);
+      fromV3Path = true;
+    } else if (
+      options?.specVersion === SpecVersion.V1_0 ||
+      options?.specVersion === SpecVersion.V2_0
+    ) {
+      data = await storage.getObject(
+        getSnapshotPath(idStr),
+        undefined,
+        options,
+      );
+    } else {
+      try {
+        data = await storage.getObject(
+          snapshotPathV3(idStr),
+          undefined,
+          options,
+        );
+        fromV3Path = true;
+      } catch (err) {
+        const isMissing =
+          err instanceof NotFoundError ||
+          (err instanceof StorageError && err.status === 403);
+        if (isMissing) {
+          data = await storage.getObject(
+            getSnapshotPath(idStr),
+            undefined,
+            options,
+          );
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (fromV3Path) {
+      // Strictly validate v3 envelope (SpecVersion 3, FileType.Snapshot,
+      // single Zstd frame with content size, XXH64 checksum, and decoded cap)
+      const v3Snapshot = parseV3Snapshot(data);
+      if (!bytesEqual(v3Snapshot.id, snapshotId)) {
+        throw new Error(
+          `Snapshot ID mismatch: requested ${idStr}, but file holds ${encodeObjectId12(v3Snapshot.id)}`,
+        );
+      }
+      return {
+        snapshot: null,
+        v3Snapshot,
+        specVersion: SpecVersion.V3_0,
+      };
+    }
+
+    // Parse v1/v2 header
     const header = parseHeader(data);
     validateFileType(header, FileType.Snapshot);
 
-    // Decompress if needed
+    if (header.specVersion === SpecVersion.V3_0) {
+      const v3Snapshot = parseV3Snapshot(data);
+      if (!bytesEqual(v3Snapshot.id, snapshotId)) {
+        throw new Error(
+          `Snapshot ID mismatch: requested ${idStr}, but file holds ${encodeObjectId12(v3Snapshot.id)}`,
+        );
+      }
+      return {
+        snapshot: null,
+        v3Snapshot,
+        specVersion: SpecVersion.V3_0,
+      };
+    }
+
+    // Decompress v1/v2 if needed
     let flatbufferData = getDataAfterHeader(data);
     if (header.compression === CompressionAlgorithm.Zstd) {
       flatbufferData = decompress(flatbufferData);
     }
 
-    // Parse FlatBuffer
+    const snapshot = parseSnapshot(flatbufferData);
+    if (!bytesEqual(snapshot.id, snapshotId)) {
+      throw new Error(
+        `Snapshot ID mismatch: requested ${idStr}, but file holds ${encodeObjectId12(snapshot.id)}`,
+      );
+    }
+
     return {
-      snapshot: parseSnapshot(flatbufferData),
+      snapshot,
+      v3Snapshot: null,
       specVersion: header.specVersion,
     };
   }
@@ -358,7 +507,7 @@ export class ReadSession {
    * Get the snapshot ID.
    */
   getSnapshotId(): ObjectId12 {
-    return this.snapshot.id;
+    return this.v3Snapshot ? this.v3Snapshot.id : this.snapshot!.id;
   }
 
   /**
@@ -372,14 +521,14 @@ export class ReadSession {
    * Get the parent snapshot ID, or null for root snapshots.
    */
   getParentSnapshotId(): ObjectId12 | null {
-    return this.snapshot.parentId;
+    return this.v3Snapshot ? this.v3Snapshot.parentId : this.snapshot!.parentId;
   }
 
   /**
    * Get the commit message for this snapshot.
    */
   getMessage(): string {
-    return this.snapshot.message;
+    return this.v3Snapshot ? this.v3Snapshot.message : this.snapshot!.message;
   }
 
   /**
@@ -387,23 +536,30 @@ export class ReadSession {
    */
   getFlushedAt(): Date {
     // flushedAt is microseconds since epoch
-    return new Date(Number(this.snapshot.flushedAt / 1000n));
+    const flushedAt = this.v3Snapshot
+      ? this.v3Snapshot.flushedAt
+      : this.snapshot!.flushedAt;
+    return new Date(Number(flushedAt / 1000n));
   }
 
   /**
    * Get deserialized snapshot metadata.
    *
-   * Decodes MessagePack (v1) or FlexBuffers (v2) metadata items
+   * Decodes MessagePack (v1), FlexBuffers (v2), or JSON (v3) metadata items
    * into a plain key-value object.
    */
   getSnapshotMetadata(): Record<string, unknown> {
-    return deserializeMetadata(this.snapshot.metadata, this.specVersion);
+    const metadata = this.v3Snapshot
+      ? this.v3Snapshot.metadata
+      : this.snapshot!.metadata;
+    return deserializeMetadata(metadata, this.specVersion);
   }
 
   /**
    * Load and parse the transaction log for this snapshot.
    *
-   * Returns null if no transaction log exists (e.g., root snapshot).
+   * Returns null if no transaction log exists (e.g., root snapshot or v3
+   * repositories, which do not write transaction log files).
    *
    * @param options - Optional request options (signal for cancellation)
    * @returns Parsed transaction log entry or null
@@ -411,7 +567,10 @@ export class ReadSession {
   async loadTransactionLog(
     options?: RequestOptions,
   ): Promise<TransactionLogEntry | null> {
-    const path = getTransactionLogPath(encodeObjectId12(this.snapshot.id));
+    if (this.v3Snapshot) {
+      return null;
+    }
+    const path = getTransactionLogPath(encodeObjectId12(this.snapshot!.id));
 
     let data: Uint8Array;
     try {
@@ -432,8 +591,120 @@ export class ReadSession {
     return parseTransactionLog(flatbufferData);
   }
 
+  /** Return the embedded root NodeLeaf for height-0 v3 snapshots, or throw for paged trees. */
+  private requireEmbeddedV3Nodes(syncMethod: string): V3NodeLeafPage {
+    const v3 = this.v3Snapshot!;
+    if (v3.nodes.height !== 0 || !(v3.nodes.root instanceof V3NodeLeafPage)) {
+      throw new Error(
+        `Cannot call synchronous ${syncMethod}() on a paged Icechunk v3 snapshot (node tree height ${v3.nodes.height}); use ${syncMethod}Async() instead`,
+      );
+    }
+    return v3.nodes.root;
+  }
+
+  /** Look up a v3 node record synchronously (height 0) or lazily through the B-tree (height > 0). */
+  private async findV3NodeRecord(
+    path: string,
+    options?: RequestOptions,
+  ): Promise<V3NodeRecord | null> {
+    const v3 = this.v3Snapshot!;
+    const key = nodeKey(path);
+    if (v3.nodes.height === 0 && v3.nodes.root instanceof V3NodeLeafPage) {
+      const idx = v3.nodes.root.keys.find(key);
+      return idx === null ? null : v3.nodes.root.nodeRecordWithKey(idx, key);
+    }
+    const hit = await findInV3Tree(
+      this.storage,
+      this.v3PageCache!,
+      v3.nodes,
+      V3_NODES_TREE_SPEC,
+      key,
+      options,
+    );
+    return hit ? hit.leaf.nodeRecordWithKey(hit.index, key) : null;
+  }
+
+  /** Resolve a chunk payload from a v3 array record (dense, sparse, or in-tree). */
+  private async resolveV3ChunkPayload(
+    record: V3NodeRecord,
+    coords: number[],
+    options?: RequestOptions,
+  ): Promise<ChunkPayload | null> {
+    const meta = record.arrayMeta;
+    if (!meta || !coordsInGrid(meta, coords)) {
+      return null;
+    }
+    switch (meta.refs.type) {
+      case "dense": {
+        const pos = densePosition(meta, coords);
+        return meta.refs.refs[pos] ?? null;
+      }
+      case "sparse":
+        return findSparseRef(
+          coords,
+          meta.refs.coords,
+          meta.refs.refs,
+          meta.keyOrder,
+        );
+      case "in_tree": {
+        const key = chunkRefsKey(record.node.id, coords, meta.keyOrder);
+        const hit = await findInV3Tree(
+          this.storage,
+          this.v3PageCache!,
+          this.v3Snapshot!.chunkRefs,
+          V3_CHUNK_REFS_TREE_SPEC,
+          key,
+          options,
+        );
+        return hit ? hit.leaf.chunkRef(hit.index) : null;
+      }
+    }
+  }
+
+  /** Defensive copy of node.id so callers cannot mutate cached page state. */
+  private static clonePublicNode(node: NodeSnapshot): NodeSnapshot {
+    return { ...node, id: node.id.slice() };
+  }
+
+  /**
+   * List secondary indexes defined on this snapshot (Icechunk 3).
+   * Returns an empty array for Icechunk 1/2 snapshots.
+   */
+  listIndexes(): IndexListing[] {
+    if (!this.v3Snapshot) return [];
+    return listV3Indexes(this.v3Snapshot);
+  }
+
+  /**
+   * Run a query against the snapshot's Icechunk 3 secondary B-tree indexes.
+   *
+   * Supports `eq`, `range`, `missing`, `and`, and `or` predicates returning
+   * `"paths"` (default), `"count"`, or `"records"` (`zarr.json` bytes), with
+   * optional `limit` and `signal`.
+   */
+  async query(
+    expr: IndexQueryExpr,
+    options?: IndexQueryOptions,
+  ): Promise<IndexQueryResult> {
+    if (!this.v3Snapshot) {
+      throw new Error(
+        "Secondary index queries are only supported on Icechunk 3 repositories",
+      );
+    }
+    return runV3Query(
+      this.storage,
+      this.v3PageCache!,
+      this.v3Snapshot,
+      expr,
+      options,
+    );
+  }
+
   /**
    * Get a node by path.
+   *
+   * Works synchronously on v1/v2 snapshots and embedded (height 0) v3 snapshots.
+   * For paged v3 snapshots (`nodes.height > 0`), use {@link getNodeAsync}.
    *
    * @param path - Absolute path (e.g., "/array" or "/group/nested")
    * @returns NodeSnapshot or null if not found
@@ -442,35 +713,355 @@ export class ReadSession {
     // Normalize path
     const normalizedPath = path.startsWith("/") ? path : `/${path}`;
 
-    // Binary search since nodes are sorted by path
-    return this.binarySearchNode(normalizedPath);
+    if (this.v3Snapshot) {
+      const leaf = this.requireEmbeddedV3Nodes("getNode");
+      const key = nodeKey(normalizedPath);
+      const idx = leaf.keys.find(key);
+      return idx === null
+        ? null
+        : ReadSession.clonePublicNode(leaf.nodeRecordWithKey(idx, key).node);
+    }
+
+    // Binary search since v1/v2 nodes are sorted by path
+    const node = this.binarySearchNode(normalizedPath);
+    return node ? ReadSession.clonePublicNode(node) : null;
+  }
+
+  /**
+   * Get a node by path asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  async getNodeAsync(
+    path: string,
+    options?: RequestOptions,
+  ): Promise<NodeSnapshot | null> {
+    options?.signal?.throwIfAborted();
+    if (!this.v3Snapshot) {
+      return this.getNode(path);
+    }
+    const record = await this.findV3NodeRecord(path, options);
+    return record ? ReadSession.clonePublicNode(record.node) : null;
+  }
+
+  /**
+   * Batch lookup of multiple node paths in one level-by-level traversal.
+   *
+   * On paged Icechunk 3 repositories, paths that land in the same B-tree leaf
+   * share a single page read. Preserves the caller's input order.
+   */
+  async getNodesAsync(
+    paths: readonly string[],
+    options?: RequestOptions,
+  ): Promise<Array<NodeSnapshot | null>> {
+    options?.signal?.throwIfAborted();
+    if (paths.length === 0) return [];
+    if (!this.v3Snapshot) {
+      return paths.map((p) => this.getNode(p));
+    }
+
+    // Sort encoded keys while tracking original caller positions
+    const indexed = paths.map((p, origIdx) => ({
+      origIdx,
+      key: nodeKey(p.startsWith("/") ? p : `/${p}`),
+    }));
+    indexed.sort((a, b) => compareBytes(a.key, b.key));
+    const sortedKeys = indexed.map((item) => item.key);
+
+    const hits = await findManyInV3Tree(
+      this.storage,
+      this.v3PageCache!,
+      this.v3Snapshot.nodes,
+      V3_NODES_TREE_SPEC,
+      sortedKeys,
+      options,
+    );
+
+    const out: Array<NodeSnapshot | null> = new Array(paths.length).fill(null);
+    for (let i = 0; i < indexed.length; i++) {
+      const hit = hits[i];
+      if (hit) {
+        const rec = hit.leaf.nodeRecordWithKey(hit.index, indexed[i]!.key);
+        out[indexed[i]!.origIdx] = ReadSession.clonePublicNode(rec.node);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Total number of nodes (groups and arrays) in the snapshot.
+   *
+   * Zero I/O on all format versions — reads `nodes.entryCount` on Icechunk 3
+   * (including paged snapshots where sync `listNodes()` throws) and
+   * `nodes.length` on Icechunk 1/2.
+   */
+  nodeCount(): number {
+    if (this.v3Snapshot) {
+      const nodes = this.v3Snapshot.nodes;
+      if (nodes.root.kind === "node_leaf") {
+        return nodes.root.length;
+      }
+      if (nodes.entryCount > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new Error(
+          `Snapshot node count ${nodes.entryCount} exceeds Number.MAX_SAFE_INTEGER`,
+        );
+      }
+      return Number(nodes.entryCount);
+    }
+    return this.snapshot!.nodes.length;
   }
 
   /**
    * List all nodes in the snapshot.
    *
+   * Works synchronously on v1/v2 snapshots and embedded (height 0) v3 snapshots.
+   * For paged v3 snapshots, use {@link listNodesAsync} or {@link listNodesPaginated}.
+   *
    * @returns Array of all nodes
    */
   listNodes(): NodeSnapshot[] {
-    return [...this.snapshot.nodes];
+    if (this.v3Snapshot) {
+      const leaf = this.requireEmbeddedV3Nodes("listNodes");
+      return leaf
+        .nodeRecordsIn(0, leaf.length)
+        .map((r) => ReadSession.clonePublicNode(r.node));
+    }
+    return this.snapshot!.nodes.map((node) =>
+      ReadSession.clonePublicNode(node),
+    );
+  }
+
+  /**
+   * List all nodes in the snapshot asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  async listNodesAsync(options?: RequestOptions): Promise<NodeSnapshot[]> {
+    options?.signal?.throwIfAborted();
+    if (!this.v3Snapshot) {
+      return this.listNodes();
+    }
+    const out: NodeSnapshot[] = [];
+    for await (const { leaf, start, end } of scanV3Tree(
+      this.storage,
+      this.v3PageCache!,
+      this.v3Snapshot.nodes,
+      V3_NODES_TREE_SPEC,
+      new Uint8Array(0),
+      null,
+      options,
+    )) {
+      for (const rec of leaf.nodeRecordsIn(start, end)) {
+        out.push(ReadSession.clonePublicNode(rec.node));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Paginated listing of nodes in the snapshot (optionally scoped to a subtree `prefix`).
+   *
+   * On paged Icechunk 3 trees, resuming from `cursor` jumps directly to the next
+   * key in O(height) without re-scanning earlier pages.
+   */
+  async listNodesPaginated(
+    options?: PaginatedNodesOptions,
+  ): Promise<PaginatedResult<NodeSnapshot>> {
+    options?.signal?.throwIfAborted();
+    const limit = validatePageLimit(options?.limit);
+
+    if (!this.v3Snapshot) {
+      let nodes = this.snapshot!.nodes;
+      if (options?.prefix && options.prefix !== "/") {
+        const norm = options.prefix.startsWith("/")
+          ? options.prefix
+          : `/${options.prefix}`;
+        const pfx = norm.endsWith("/") ? norm : `${norm}/`;
+        nodes = nodes.filter((n) => n.path.startsWith(pfx));
+      }
+      if (options?.cursor !== undefined) {
+        const afterPath = decodeStringCursor(options.cursor);
+        nodes = nodes.filter((n) => compareUtf8Bytes(n.path, afterPath) > 0);
+      }
+      const items = nodes
+        .slice(0, limit)
+        .map((n) => ReadSession.clonePublicNode(n));
+      const nextCursor =
+        nodes.length > limit
+          ? encodeStringCursor(items[items.length - 1]!.path)
+          : null;
+      return { items, nextCursor };
+    }
+
+    const baseLo =
+      options?.prefix && options.prefix !== "/"
+        ? groupPrefix(options.prefix)
+        : new Uint8Array(0);
+    const hi =
+      options?.prefix && options.prefix !== "/"
+        ? prefixSuccessor(baseLo)
+        : null;
+    return this.scanV3NodesPage(baseLo, hi, limit, options?.cursor, options);
   }
 
   /**
    * List children of a group.
    *
+   * Works synchronously on v1/v2 snapshots and embedded (height 0) v3 snapshots.
+   * For paged v3 snapshots, use {@link listChildrenAsync} or {@link listChildrenPaginated}.
+   *
    * @param parentPath - Path to the parent group (use "/" for root)
    * @returns Array of child nodes
    */
   listChildren(parentPath: string): NodeSnapshot[] {
+    if (this.v3Snapshot) {
+      const leaf = this.requireEmbeddedV3Nodes("listChildren");
+      const lo = childrenPrefix(parentPath);
+      const hi = prefixSuccessor(lo);
+      const start = leaf.keys.lowerBound(lo);
+      const end =
+        hi !== null ? Math.max(start, leaf.keys.lowerBound(hi)) : leaf.length;
+      return leaf
+        .nodeRecordsIn(start, end)
+        .map((r) => ReadSession.clonePublicNode(r.node));
+    }
+
     const normalizedParent = parentPath === "/" ? "" : parentPath;
     const prefix = normalizedParent + "/";
 
-    return this.snapshot.nodes.filter((node) => {
+    return this.snapshot!.nodes.filter((node) => {
       if (!node.path.startsWith(prefix)) return false;
-      // Check it's a direct child (no more slashes after prefix)
+      // Check it's a direct child (nonempty segment, no more slashes after prefix)
       const rest = node.path.slice(prefix.length);
-      return !rest.includes("/");
-    });
+      return rest.length > 0 && !rest.includes("/");
+    }).map((node) => ReadSession.clonePublicNode(node));
+  }
+
+  /**
+   * List direct children of a group asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  async listChildrenAsync(
+    parentPath: string,
+    options?: RequestOptions,
+  ): Promise<NodeSnapshot[]> {
+    options?.signal?.throwIfAborted();
+    if (!this.v3Snapshot) {
+      return this.listChildren(parentPath);
+    }
+    const lo = childrenPrefix(parentPath);
+    const hi = prefixSuccessor(lo);
+    const out: NodeSnapshot[] = [];
+    for await (const { leaf, start, end } of scanV3Tree(
+      this.storage,
+      this.v3PageCache!,
+      this.v3Snapshot.nodes,
+      V3_NODES_TREE_SPEC,
+      lo,
+      hi,
+      options,
+    )) {
+      for (const rec of leaf.nodeRecordsIn(start, end)) {
+        out.push(ReadSession.clonePublicNode(rec.node));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Paginated listing of direct children of a group.
+   *
+   * Ideal for huge Icechunk 3 collections where a single group may hold millions
+   * of scenes/arrays. Resuming from `cursor` seeks in O(height).
+   */
+  async listChildrenPaginated(
+    parentPath: string,
+    options?: PaginatedListOptions,
+  ): Promise<PaginatedResult<NodeSnapshot>> {
+    options?.signal?.throwIfAborted();
+    const limit = validatePageLimit(options?.limit);
+
+    if (!this.v3Snapshot) {
+      let children = this.listChildren(parentPath);
+      if (options?.cursor !== undefined) {
+        const afterPath = decodeStringCursor(options.cursor);
+        children = children.filter(
+          (n) => compareUtf8Bytes(n.path, afterPath) > 0,
+        );
+      }
+      const items = children.slice(0, limit);
+      const nextCursor =
+        children.length > limit
+          ? encodeStringCursor(items[items.length - 1]!.path)
+          : null;
+      return { items, nextCursor };
+    }
+
+    const baseLo = childrenPrefix(parentPath);
+    const hi = prefixSuccessor(baseLo);
+    return this.scanV3NodesPage(baseLo, hi, limit, options?.cursor, options);
+  }
+
+  /** Read one page of v3 nodes in `[baseLo, hi)` starting after `cursor`. */
+  private async scanV3NodesPage(
+    baseLo: Uint8Array,
+    hi: Uint8Array | null,
+    limit: number,
+    cursor: string | undefined,
+    options?: RequestOptions,
+  ): Promise<PaginatedResult<NodeSnapshot>> {
+    let lo = baseLo;
+    if (cursor !== undefined) {
+      const resumeKey = decodeKeyCursor(cursor);
+      if (compareBytes(resumeKey, baseLo) > 0) {
+        lo = resumeKey;
+      }
+    }
+    if (hi !== null && compareBytes(lo, hi) >= 0) {
+      return { items: [], nextCursor: null };
+    }
+
+    const items: NodeSnapshot[] = [];
+    let lastKey: Uint8Array | null = null;
+    let hasMore = false;
+
+    for await (const { leaf, start, end } of scanV3Tree(
+      this.storage,
+      this.v3PageCache!,
+      this.v3Snapshot!.nodes,
+      V3_NODES_TREE_SPEC,
+      lo,
+      hi,
+      options,
+    )) {
+      const remaining = limit - items.length;
+      if (remaining === 0) {
+        hasMore = true;
+        break;
+      }
+      const available = end - start;
+      if (available > remaining) {
+        // Take exactly `remaining` entries and note that more exist
+        const recs = leaf.nodeRecordsIn(start, start + remaining);
+        for (const rec of recs) {
+          items.push(ReadSession.clonePublicNode(rec.node));
+          lastKey = rec.key;
+        }
+        hasMore = true;
+        break;
+      }
+      const recs = leaf.nodeRecordsIn(start, end);
+      for (const rec of recs) {
+        items.push(ReadSession.clonePublicNode(rec.node));
+        lastKey = rec.key;
+      }
+    }
+
+    return {
+      items,
+      nextCursor: hasMore && lastKey !== null ? encodeKeyCursor(lastKey) : null,
+    };
   }
 
   /**
@@ -488,6 +1079,20 @@ export class ReadSession {
   }
 
   /**
+   * Get the Zarr metadata for a node asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  async getMetadataAsync(
+    path: string,
+    options?: RequestOptions,
+  ): Promise<unknown | null> {
+    const raw = await this.getRawMetadataAsync(path, options);
+    if (!raw) return null;
+    return JSON.parse(new TextDecoder().decode(raw));
+  }
+
+  /**
    * Get raw user data (Zarr metadata bytes) for a node.
    *
    * @param path - Path to the node
@@ -497,6 +1102,23 @@ export class ReadSession {
     const node = this.getNode(path);
     if (!node) return null;
     return node.userData;
+  }
+
+  /**
+   * Get raw user data (Zarr metadata bytes) for a node asynchronously.
+   *
+   * Supports all format versions including paged Icechunk v3 node trees.
+   */
+  async getRawMetadataAsync(
+    path: string,
+    options?: RequestOptions,
+  ): Promise<Uint8Array | null> {
+    options?.signal?.throwIfAborted();
+    if (!this.v3Snapshot) {
+      return this.getRawMetadata(path);
+    }
+    const record = await this.findV3NodeRecord(path, options);
+    return record ? record.node.userData : null;
   }
 
   /**
@@ -514,6 +1136,18 @@ export class ReadSession {
   ): Promise<Uint8Array | null> {
     options?.signal?.throwIfAborted();
     const requestOptions = toRequestOptions(options);
+
+    if (this.v3Snapshot) {
+      const record = await this.findV3NodeRecord(path, requestOptions);
+      if (!record || !record.arrayMeta) return null;
+      const payload = await this.resolveV3ChunkPayload(
+        record,
+        coords,
+        requestOptions,
+      );
+      if (!payload) return null;
+      return this.fetchChunkPayload(payload, options);
+    }
 
     const node = this.getNode(path);
     if (!node || node.nodeData.type !== "array") {
@@ -569,6 +1203,18 @@ export class ReadSession {
     options?.signal?.throwIfAborted();
     const requestOptions = toRequestOptions(options);
 
+    if (this.v3Snapshot) {
+      const record = await this.findV3NodeRecord(path, requestOptions);
+      if (!record || !record.arrayMeta) return null;
+      const payload = await this.resolveV3ChunkPayload(
+        record,
+        coords,
+        requestOptions,
+      );
+      if (!payload) return null;
+      return this.fetchChunkPayloadRange(payload, range, options);
+    }
+
     const node = this.getNode(path);
     if (!node || node.nodeData.type !== "array") {
       return null;
@@ -612,6 +1258,48 @@ export class ReadSession {
     return true;
   }
 
+  /** Fetch a byte range from a native repository chunk object. */
+  private async fetchNativeRange(
+    path: string,
+    requestedStart: number,
+    expectedSize: number,
+    options?: ReadOptions,
+  ): Promise<Uint8Array> {
+    if (expectedSize === 0) {
+      return new Uint8Array(0);
+    }
+    const requestedEnd = requestedStart + expectedSize;
+    const store = await this.getNativeStore(options);
+    let data: Uint8Array | undefined;
+    try {
+      data = await store.getRange(
+        path,
+        { offset: requestedStart, length: expectedSize },
+        { signal: options?.signal },
+      );
+    } catch (err) {
+      if (err instanceof NotFoundError) {
+        throw new V3CorruptRepositoryError(
+          `Missing referenced chunk object: ${path}`,
+          path,
+          err,
+        );
+      }
+      throw err;
+    }
+    if (!data) {
+      throw new V3CorruptRepositoryError(
+        `Missing or empty referenced chunk object ${path} range ${requestedStart}-${requestedEnd - 1}`,
+        path,
+      );
+    }
+    if (data.length === expectedSize) return data;
+
+    throw new Error(
+      `Storage returned ${data.length} bytes for ${path} range ${requestedStart}-${requestedEnd - 1}; expected ${expectedSize} bytes`,
+    );
+  }
+
   /** Fetch chunk data based on payload type */
   private async fetchChunkPayload(
     payload: ChunkPayload,
@@ -623,23 +1311,21 @@ export class ReadSession {
 
       case "native": {
         const path = getChunkPath(encodeObjectId12(payload.chunkId));
-        const requestedStart = payload.offset;
-        const requestedEnd = payload.offset + payload.length;
-        const store = await this.getNativeStore(options);
-        const data = await store.getRange(
+        return this.fetchNativeRange(
           path,
-          { offset: requestedStart, length: payload.length },
-          { signal: options?.signal },
+          payload.offset,
+          payload.length,
+          options,
         );
-        if (!data) {
-          throw new Error(
-            `Failed to fetch native chunk from ${path} range ${requestedStart}-${requestedEnd - 1}: empty response`,
-          );
-        }
-        if (data.length === payload.length) return data;
+      }
 
-        throw new Error(
-          `Storage returned ${data.length} bytes for ${path} range ${requestedStart}-${requestedEnd - 1}; expected ${payload.length} bytes`,
+      case "native_v3": {
+        const path = chunkPathV3(payload.writer, payload.seq);
+        return this.fetchNativeRange(
+          path,
+          payload.offset,
+          payload.length,
+          options,
         );
       }
 
@@ -687,20 +1373,48 @@ export class ReadSession {
     range: { offset: number; length: number } | { suffixLength: number },
     options?: ReadOptions,
   ): Promise<Uint8Array> {
-    // Compute absolute start/end within the chunk's data
+    const payloadLength =
+      payload.type === "inline" ? payload.data.length : payload.length;
+
+    // Validate and normalize range strictly within [0, payloadLength] so a
+    // range request can never read neighboring chunks in a shared chunk object.
     let rangeStart: number;
     let rangeEnd: number;
 
     if ("suffixLength" in range) {
-      rangeStart =
-        payload.type === "inline"
-          ? payload.data.length - range.suffixLength
-          : payload.length - range.suffixLength;
-      rangeEnd =
-        payload.type === "inline" ? payload.data.length : payload.length;
+      if (!Number.isSafeInteger(range.suffixLength) || range.suffixLength < 0) {
+        throw new RangeError(
+          `Invalid chunk suffixLength: ${range.suffixLength}`,
+        );
+      }
+      rangeStart = Math.max(0, payloadLength - range.suffixLength);
+      rangeEnd = payloadLength;
     } else {
+      if (
+        !Number.isSafeInteger(range.offset) ||
+        range.offset < 0 ||
+        !Number.isSafeInteger(range.length) ||
+        range.length < 0
+      ) {
+        throw new RangeError(
+          `Invalid chunk range: offset=${range.offset}, length=${range.length}`,
+        );
+      }
+      if (
+        range.offset > payloadLength ||
+        range.length > payloadLength - range.offset
+      ) {
+        throw new RangeError(
+          `Chunk range [${range.offset}, ${range.offset + range.length}) exceeds chunk length ${payloadLength}`,
+        );
+      }
       rangeStart = range.offset;
       rangeEnd = range.offset + range.length;
+    }
+
+    const expectedSize = rangeEnd - rangeStart;
+    if (expectedSize === 0) {
+      return new Uint8Array(0);
     }
 
     switch (payload.type) {
@@ -708,31 +1422,41 @@ export class ReadSession {
         return payload.data.slice(rangeStart, rangeEnd);
 
       case "native": {
-        const path = getChunkPath(encodeObjectId12(payload.chunkId));
-        const requestedStart = payload.offset + rangeStart;
-        const expectedSize = rangeEnd - rangeStart;
-        const requestedEnd = requestedStart + expectedSize;
-        const store = await this.getNativeStore(options);
-        const data = await store.getRange(
-          path,
-          { offset: requestedStart, length: expectedSize },
-          { signal: options?.signal },
+        const absoluteStart = checkedAbsoluteOffset(
+          payload.offset,
+          rangeStart,
+          expectedSize,
         );
-        if (!data) {
-          throw new Error(
-            `Failed to fetch native chunk from ${path} range ${requestedStart}-${requestedEnd - 1}: empty response`,
-          );
-        }
-        if (data.length === expectedSize) return data;
+        const path = getChunkPath(encodeObjectId12(payload.chunkId));
+        return this.fetchNativeRange(
+          path,
+          absoluteStart,
+          expectedSize,
+          options,
+        );
+      }
 
-        throw new Error(
-          `Storage returned ${data.length} bytes for ${path} range ${requestedStart}-${requestedEnd - 1}; expected ${expectedSize} bytes`,
+      case "native_v3": {
+        const absoluteStart = checkedAbsoluteOffset(
+          payload.offset,
+          rangeStart,
+          expectedSize,
+        );
+        const path = chunkPathV3(payload.writer, payload.seq);
+        return this.fetchNativeRange(
+          path,
+          absoluteStart,
+          expectedSize,
+          options,
         );
       }
 
       case "virtual": {
-        const absoluteStart = payload.offset + rangeStart;
-        const expectedSize = rangeEnd - rangeStart;
+        const absoluteStart = checkedAbsoluteOffset(
+          payload.offset,
+          rangeStart,
+          expectedSize,
+        );
 
         const { url: absoluteLocation, container } =
           resolveVirtualChunkLocation(
@@ -771,7 +1495,7 @@ export class ReadSession {
 
   /** Binary search for a node by path */
   private binarySearchNode(path: string): NodeSnapshot | null {
-    const nodes = this.snapshot.nodes;
+    const nodes = this.snapshot!.nodes;
     let low = 0;
     let high = nodes.length - 1;
 
@@ -1025,4 +1749,79 @@ function translateToHttpUrl(
 
   // Already HTTP(S) or unsupported scheme - pass through
   return url;
+}
+
+const DEFAULT_PAGE_LIMIT = 1000;
+const cursorDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function checkedAbsoluteOffset(
+  payloadOffset: number,
+  rangeStart: number,
+  expectedSize: number,
+): number {
+  const start = payloadOffset + rangeStart;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(start + expectedSize)
+  ) {
+    throw new RangeError(
+      `Chunk absolute byte range [${start}, ${start + expectedSize}) exceeds Number.MAX_SAFE_INTEGER`,
+    );
+  }
+  return start;
+}
+
+function validatePageLimit(limit: number | undefined): number {
+  if (limit === undefined) return DEFAULT_PAGE_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError(
+      `Invalid pagination limit: ${limit} (must be a positive integer)`,
+    );
+  }
+  return limit;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  if (hex.length % 2 !== 0 || !/^[0-9a-f]*$/.test(hex)) {
+    throw new Error("Invalid pagination cursor");
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+  }
+  return out;
+}
+
+function encodeKeyCursor(lastKey: Uint8Array): string {
+  // Append 0x00 to produce the smallest byte string strictly greater than lastKey
+  const next = new Uint8Array(lastKey.length + 1);
+  next.set(lastKey, 0);
+  next[lastKey.length] = 0;
+  return `k:${bytesToHex(next)}`;
+}
+
+function decodeKeyCursor(cursor: string): Uint8Array {
+  if (!cursor.startsWith("k:")) {
+    throw new Error("Invalid pagination cursor");
+  }
+  return hexToBytes(cursor.slice(2));
+}
+
+function encodeStringCursor(path: string): string {
+  return `p:${bytesToHex(utf8Encoder.encode(path))}`;
+}
+
+function decodeStringCursor(cursor: string): string {
+  if (!cursor.startsWith("p:")) {
+    throw new Error("Invalid pagination cursor");
+  }
+  return cursorDecoder.decode(hexToBytes(cursor.slice(2)));
 }

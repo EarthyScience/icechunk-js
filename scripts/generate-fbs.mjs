@@ -23,12 +23,25 @@ execSync(
   { stdio: "inherit", cwd: PROJECT_DIR },
 );
 
-execSync("node scripts/postgen-fbs.cjs ./src/format/flatbuffers", {
+execSync("node scripts/postgen-fbs.cjs ./src/format/flatbuffers generated", {
   stdio: "inherit",
   cwd: PROJECT_DIR,
 });
 
-execSync("npx prettier --write src/format/flatbuffers/generated", {
+execSync(
+  `"${flatc}" -T -o ./src/format/flatbuffers --gen-all ./flatbuffers/v3.fbs`,
+  { stdio: "inherit", cwd: PROJECT_DIR },
+);
+
+execSync("node scripts/postgen-fbs.cjs ./src/format/flatbuffers ic3", {
   stdio: "inherit",
   cwd: PROJECT_DIR,
 });
+
+execSync(
+  "npx prettier --write src/format/flatbuffers/generated src/format/flatbuffers/ic3",
+  {
+    stdio: "inherit",
+    cwd: PROJECT_DIR,
+  },
+);
